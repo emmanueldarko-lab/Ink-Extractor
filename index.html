@@ -9,12 +9,21 @@
   label{display:block;margin:10px 0}
   canvas{max-width:100%;border:1px solid #999;background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/20px 20px}
   button{font:inherit;padding:8px 16px;margin-top:10px}
+  #drop{display:flex;flex-direction:column;align-items:center;gap:12px;padding:56px 16px;margin:16px 0;
+    border:3px dashed #2563eb;border-radius:16px;background:#eff6ff;color:#14213d;text-align:center;cursor:pointer}
+  #drop strong{font-size:1.5rem}
+  #file{font-size:1rem;max-width:100%}
+  #drop:hover{background:#dbeafe}
 </style>
 </head>
 <body>
 <h1>Emma Ink Extractor</h1>
 <p>Removes the paper and keeps the writing exactly as it looks. Your image stays on your device.</p>
-<input type="file" id="file" accept="image/*">
+<label id="drop">
+  <strong>📁 Tap to choose a picture</strong>
+  <span>or drag it here, or paste with Ctrl+V</span>
+  <input type="file" id="file" accept="image/*">
+</label>
 <label>Sensitivity (higher keeps fainter strokes) <input type="range" id="sens" min="5" max="60" value="42"></label>
 <label>Remove specks smaller than <input type="range" id="speck" min="0" max="200" value="40"></label>
 <label>Join strokes closer than (lower splits more) <input type="range" id="gap" min="0" max="80" value="20"></label>
@@ -32,7 +41,8 @@ const $ = id => document.getElementById(id);
 const out = $("out"), ctx = out.getContext("2d", {willReadFrequently: true});
 let source = null, pieces = [];
 
-$("file").onchange = e => {
+function load(file) {
+  if (!file || !file.type.startsWith("image/")) return;
   const img = new Image();
   img.onload = () => {
     // Enlarge small images so thin strokes and curves stay smooth (capped for memory)
@@ -45,8 +55,12 @@ $("file").onchange = e => {
     $("save").disabled = $("pdf").disabled = $("word").disabled = false;
   };
   img.onerror = () => alert("That file could not be read as an image.");
-  img.src = URL.createObjectURL(e.target.files[0]);
-};
+  img.src = URL.createObjectURL(file);
+}
+$("file").onchange = e => load(e.target.files[0]);
+document.ondragover = e => e.preventDefault();
+document.ondrop = e => { e.preventDefault(); load(e.dataTransfer.files[0]); };
+document.onpaste = e => load(e.clipboardData.files[0]);
 $("gap").onchange = $("sens").onchange = $("speck").onchange = () => source && extract();
 
 function extract() {
