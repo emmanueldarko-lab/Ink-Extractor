@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emma Ink Extractor</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0 auto;padding:16px;max-width:900px}
+  label{display:block;margin:10px 0}
+  canvas{max-width:100%;border:1px solid #999;background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/20px 20px}
+  button{font:inherit;padding:8px 16px;margin-top:10px}
+</style>
+</head>
+<body>
+<h1>Emma Ink Extractor</h1>
+<p>Removes the paper and keeps the writing exactly as it looks. Your image stays on your device.</p>
+<input type="file" id="file" accept="image/*">
+<label>Sensitivity (higher keeps fainter strokes) <input type="range" id="sens" min="5" max="60" value="42"></label>
+<label>Remove specks smaller than <input type="range" id="speck" min="0" max="200" value="40"></label>
+<label>Join strokes closer than (lower splits more) <input type="range" id="gap" min="0" max="80" value="20"></label>
+<canvas id="out"></canvas>
+<p>Separate pieces: untick any you don't want in the PDF or Word file.</p>
+<div id="list" style="display:flex;flex-wrap:wrap;gap:8px"></div>
+<button id="save" disabled>Download PNG</button>
+<button id="pdf" disabled>Download PDF</button>
+<button id="word" disabled>Download Word</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const out = $("out"), ctx = out.getContext("2d", {willReadFrequently: true});
+let source = null, pieces = [];
+
+$("file").onchange = e => {
+  const img = new Image();
+  img.onload = () => {
+    // Enlarge small images so thin strokes and curves stay smooth (capped for memory)
+    const k = Math.max(1, Math.min(4, Math.sqrt(12e6 / (img.width * img.height))));
+    out.width = Math.round(img.width * k); out.height = Math.round(img.height * k);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, out.width, out.height);
+    source = ctx.getImageData(0, 0, out.width, out.height);
+    extract();
+    $("save").disabled = $("pdf").disabled = $("word").disabled = false;
+  };
+  img.onerror = () => alert("That file could not be read as an image.");
+  img.src = URL.createObjectURL(e.target.files[0]);
+};
+$("gap").onchange = $("sens").onchange = $("speck").onchange = () => source && extract();
+
+function extract() {
+  const {width: w, height: h, data} = source;
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++)
+    gray[i] = .299 * data[i*4] + .587 * data[i*4+1] + .114 * data[i*4+2];
+
+  // Integral image: fast local average, so shadows and uneven light are handled
+  const W = w + 1, sum = new Float64Array(W * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      row += gray[y*w + x];
+      sum[(y+1)*W + x+1] = sum[y*W + x+1] + row;
+    }
+  }
+  const r = Math.max(12, Math.round(Math.min(w, h) / 20));
+  const cut = 70 - $("sens").value;   // how much darker than paper counts as ink
+  const alpha = new Uint8ClampedArray(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+      const mean = (sum[y1*W+x1] - sum[y0*W+x1] - sum[y1*W+x0] + sum[y0*W+x0]) / ((x1-x0) * (y1-y0));
+      // Soft edge keeps strokes smooth
+      alpha[y*w + x] = (mean - gray[y*w + x] - cut * .4) / (cut * .6) * 255;
+    }
+  }
+
+  // Delete tiny connected blobs (paper grain, dust)
+  const blobs = [], seen = new Uint8Array(w * h), min = +$("speck").value;
+  for (let s = 0; s < w * h; s++) {
+    if (seen[s] || !alpha[s]) continue;
+    const blob = [s]; seen[s] = 1;
+    for (let k = 0; k < blob.length; k++) {
+      const p = blob[k], px = p % w;
+      for (const q of [p-w, p+w, px ? p-1 : -1, px < w-1 ? p+1 : -1])
+        if (q >= 0 && q < w*h && !seen[q] && alpha[q]) { seen[q] = 1; blob.push(q); }
+    }
+    if (blob.length < min) { blob.forEach(p => alpha[p] = 0); continue; }
+    const b = {x0: w, y0: h, x1: 0, y1: 0, px: blob};
+    for (const p of blob) {
+      const x = p % w, y = (p / w) | 0;
+      b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
+      b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
+    }
+    blobs.push(b);
+  }
+
+  const result = new ImageData(new Uint8ClampedArray(data), w, h);
+  for (let i = 0; i < w * h; i++) result.data[i*4+3] = alpha[i];
+  ctx.putImageData(result, 0, 0);
+  split(blobs, result);
+}
+
+// Thicken every stroke by half the gap; strokes that then touch belong together
+function groupBlobs(blobs, w, h, gap) {
+  const r = Math.ceil(gap / 2), W = w + 1, sum = new Int32Array(W * (h + 1)), ink = new Uint8Array(w * h);
+  for (const b of blobs) for (const p of b.px) ink[p] = 1;
+  for (let y = 0; y < h; y++)
+    for (let x = 0, row = 0; x < w; x++) {
+      row += ink[y*w + x];
+      sum[(y+1)*W + x+1] = sum[y*W + x+1] + row;
+    }
+  const thick = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x-r), x1 = Math.min(w, x+r+1), y0 = Math.max(0, y-r), y1 = Math.min(h, y+r+1);
+      thick[y*w + x] = sum[y1*W+x1] - sum[y0*W+x1] - sum[y1*W+x0] + sum[y0*W+x0] > 0;
+    }
+  const label = new Int32Array(w * h), groups = new Map();
+  let next = 0;
+  for (const b of blobs) {
+    const s = b.px[0];
+    if (!label[s]) {
+      label[s] = ++next;
+      const queue = [s];
+      for (let k = 0; k < queue.length; k++) {
+        const p = queue[k], x = p % w;
+        for (const q of [p-w, p+w, x ? p-1 : -1, x < w-1 ? p+1 : -1])
+          if (q >= 0 && q < w*h && thick[q] && !label[q]) { label[q] = next; queue.push(q); }
+      }
+    }
+    const a = groups.get(label[s]);
+    if (!a) groups.set(label[s], {...b});
+    else {
+      a.x0 = Math.min(a.x0, b.x0); a.y0 = Math.min(a.y0, b.y0);
+      a.x1 = Math.max(a.x1, b.x1); a.y1 = Math.max(a.y1, b.y1);
+      a.px = a.px.concat(b.px);
+    }
+  }
+  return [...groups.values()];
+}
+
+// Join nearby strokes into pieces, then give each piece its own canvas
+function split(blobs, result) {
+  const g = +$("gap").value, w = result.width, groups = [];
+  for (const group of groupBlobs(blobs, w, result.height, g)) groups.push(group);
+  $("list").textContent = "";
+  pieces = groups.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0).map((b, n) => {
+    const c = document.createElement("canvas");
+    c.width = b.x1 - b.x0 + 1; c.height = b.y1 - b.y0 + 1;
+    const d = new ImageData(c.width, c.height);
+    for (const p of b.px) {
+      const at = ((((p / w) | 0) - b.y0) * c.width + p % w - b.x0) * 4;
+      d.data.set(result.data.subarray(p * 4, p * 4 + 4), at);
+    }
+    c.getContext("2d").putImageData(d, 0, 0);
+    c.style.maxWidth = "180px";
+    const item = document.createElement("div");
+    const tick = Object.assign(document.createElement("input"), {type: "checkbox", checked: true});
+    item.append(tick, c);
+    $("list").append(item);
+    return {c, tick, x: b.x0, y: b.y0};
+  });
+}
+
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.download = "extracted-ink.png";
+  a.href = out.toDataURL("image/png");
+  a.click();
+};
+
+// Fit the picture inside an A4 page with margins
+function fit(maxW, maxH) {
+  const k = Math.min(maxW / out.width, maxH / out.height);
+  return [out.width * k, out.height * k];
+}
+$("pdf").onclick = () => {
+  if (!window.jspdf) return alert("PDF export needs an internet connection. Reconnect and reload.");
+  const doc = new jspdf.jsPDF({unit: "mm", format: "a4"});
+  const k = fit(190, 277)[0] / out.width;
+  pieces.filter(p => p.tick.checked).forEach((p, n) =>
+    doc.addImage(p.c.toDataURL(), "PNG", 10 + p.x * k, 10 + p.y * k, p.c.width * k, p.c.height * k, "p" + n));
+  doc.save("extracted-ink.pdf");
+};
+$("word").onclick = async () => {
+  if (!window.docx || !window.JSZip) return alert("Word export needs an internet connection. Reconnect and reload.");
+  const k = fit(600, 900)[0] / out.width, images = [];
+  for (const p of pieces.filter(p => p.tick.checked)) {
+    const png = await new Promise(done => p.c.toBlob(done, "image/png"));
+    // Floating picture at its original position (9525 units per screen pixel)
+    const at = v => ({relative: "page", offset: Math.round((40 + v * k) * 9525)});
+    images.push(new docx.ImageRun({data: await png.arrayBuffer(),
+      transformation: {width: p.c.width * k, height: p.c.height * k},
+      floating: {horizontalPosition: at(p.x), verticalPosition: at(p.y), allowOverlap: true}}));
+  }
+  const doc = new docx.Document({sections: [{children: [new docx.Paragraph({children: images})]}]});
+  const a = document.createElement("a");
+  // Give every picture its own ID so Word can open and edit each one
+  const zip = await JSZip.loadAsync(await docx.Packer.toBlob(doc));
+  let id = 0;
+  const xml = (await zip.file("word/document.xml").async("string"))
+    .replace(/<wp:docPr id="\d+"/g, () => `<wp:docPr id="${++id}"`);
+  zip.file("word/document.xml", xml);
+  a.href = URL.createObjectURL(await zip.generateAsync({type: "blob",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}));
+  a.download = "extracted-ink.docx";
+  a.click();
+};
+</script>
+</body>
+</html>
